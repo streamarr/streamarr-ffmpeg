@@ -114,3 +114,4 @@ streamarr-0009-stamp-dvd-pcm-packets-by-their-first-byte.patch
 streamarr-0010-apply-the-rpu-linear-matrix-before-lms-to-rgb.patch
 streamarr-0011-reshape-with-mmr-from-the-base-layer-values.patch
 streamarr-0012-round-10-bit-samples-on-the-tonemapx-neon-path.patch
+streamarr-0013-choose-the-tonemapx-reshaping-piece-in-one-function.patch
