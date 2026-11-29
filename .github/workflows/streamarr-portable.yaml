@@ -204,7 +204,7 @@ jobs:
       # wrong place, and the check's RPU with two MMR pieces comes out up to 469 chroma codes wrong.
       # The edge check holds every pixel of a 2x2 block to the block's own chroma sample, which
       # the definition reshapes with the piece its own code picks. tonemapx reads chroma that way;
-      # streamarr-0018 makes tonemap_cuda read it that way too, which only a GPU host can check.
+      # streamarr-0019 makes tonemap_cuda read it that way too, which only a GPU host can check.
       # Each check writes its own profile 5 streams. It runs the path the runner's CPU selects
       # (AVX2 on Linux, NEON on macOS), then plain C, then SSE4.2 where the CPU has it.
       # linuxarm64 binaries cannot run on these runners.
