@@ -198,7 +198,14 @@ jobs:
       # Without streamarr-0011 it reshapes chroma with MMR from luma and chroma already reshaped,
       # and the check's MMR RPU comes out up to 9 luma codes wrong. Without streamarr-0012 the NEON
       # path truncates every 10-bit sample, and the mean error is half a code instead of zero.
-      # The check writes its own profile 5 stream. It runs the path the runner's CPU selects
+      # Without streamarr-0014 it reshapes P and T with their first piece only, and the check's
+      # RPUs with two, three and eight polynomial pieces come out up to 109 chroma codes wrong.
+      # Without streamarr-0015 it reads the MMR weights of a component's second piece from the
+      # wrong place, and the check's RPU with two MMR pieces comes out up to 469 chroma codes wrong.
+      # The edge check holds every pixel of a 2x2 block to the block's own chroma sample, which
+      # the definition reshapes with the piece its own code picks. tonemapx reads chroma that way;
+      # streamarr-0018 makes tonemap_cuda read it that way too, which only a GPU host can check.
+      # Each check writes its own profile 5 streams. It runs the path the runner's CPU selects
       # (AVX2 on Linux, NEON on macOS), then plain C, then SSE4.2 where the CPU has it.
       # linuxarm64 binaries cannot run on these runners.
       - name: Check the colours tonemapx writes for Dolby Vision profile 5
@@ -209,10 +216,12 @@ jobs:
           set -euo pipefail
           bin="$(mktemp -d)"
           tar -xJf streamarr-release/*.tar.xz -C "${bin}" ffmpeg
-          check=(python3 streamarr/tests/dolby_vision_profile5_colour.py --ffmpeg "${bin}/ffmpeg" --filter tonemapx)
-          "${check[@]}"
-          "${check[@]}" --cpuflags 0
-          if [[ "${TARGET}" == linux64 ]]; then "${check[@]}" --cpuflags sse4.2; fi
+          for script in dolby_vision_profile5_colour dolby_vision_chroma_edges; do
+            check=(python3 "streamarr/tests/${script}.py" --ffmpeg "${bin}/ffmpeg" --filter tonemapx)
+            "${check[@]}"
+            "${check[@]}" --cpuflags 0
+            if [[ "${TARGET}" == linux64 ]]; then "${check[@]}" --cpuflags sse4.2; fi
+          done
 
       # Without streamarr-0006 tonemapx allocates the parsed RPU of every Dolby Vision profile 5
       # frame again and frees only the last one, so its memory grows by 2,728 bytes a frame. The

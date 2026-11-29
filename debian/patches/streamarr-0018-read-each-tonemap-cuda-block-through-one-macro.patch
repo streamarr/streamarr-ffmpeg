@@ -1,0 +1,39 @@
+Description: avfilter/tonemap_cuda: read each 2x2 block through one macro
+ The kernels read the four pixels of a block with read_tex_px_flt() in
+ _READER. Move that read into _READ_2X2, which takes the function that
+ reads a pixel, and define _READER with it. The compiled kernels are
+ byte-identical.
+Author: Streamarr
+Forwarded: no
+Last-Update: 2026-11-29
+---
+Index: FFmpeg/libavfilter/cuda/tonemap.cu
+===================================================================
+--- FFmpeg.orig/libavfilter/cuda/tonemap.cu
++++ FFmpeg/libavfilter/cuda/tonemap.cu
+@@ -448,18 +448,20 @@ extern "C" {
+ 
+ extern "C" {
+ 
+-#define _READER \
++#define _READ_2X2(READ) \
+     int xi = blockIdx.x * blockDim.x + threadIdx.x; \
+     int yi = blockIdx.y * blockDim.y + threadIdx.y; \
+     int x = xi << 1; \
+     int y = yi << 1; \
+     if (y + 1 >= src.height || x + 1 >= src.width) \
+         return; \
+-    float3 yuv0 = read_tex_px_flt(src, x,     y); \
+-    float3 yuv1 = read_tex_px_flt(src, x + 1, y); \
+-    float3 yuv2 = read_tex_px_flt(src, x,     y + 1); \
+-    float3 yuv3 = read_tex_px_flt(src, x + 1, y + 1);
++    float3 yuv0 = READ(src, x,     y); \
++    float3 yuv1 = READ(src, x + 1, y); \
++    float3 yuv2 = READ(src, x,     y + 1); \
++    float3 yuv3 = READ(src, x + 1, y + 1);
+ 
++#define _READER _READ_2X2(read_tex_px_flt)
++
+ #define _RESHAPE \
+     const float *dovi_params = dovi_buf; \
+     const float *dovi_pivots = dovi_buf + 24; \
