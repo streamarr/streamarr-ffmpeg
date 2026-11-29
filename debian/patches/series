@@ -120,3 +120,4 @@ streamarr-0015-read-each-mmr-piece-from-its-own-offset-in-tonemapx.patch
 streamarr-0016-choose-the-tonemap-cuda-reshaping-piece-by-its-index.patch
 streamarr-0017-keep-a-tonemap-cuda-sample-on-a-pivot-in-the-piece-above.patch
 streamarr-0018-read-each-tonemap-cuda-block-through-one-macro.patch
+streamarr-0019-give-each-tonemap-cuda-block-its-own-chroma-sample.patch

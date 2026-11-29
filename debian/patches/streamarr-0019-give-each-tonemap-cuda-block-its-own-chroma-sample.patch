@@ -1,0 +1,99 @@
+Description: avfilter/tonemap_cuda: give each block its own chroma sample for Dolby Vision
+ The kernels read chroma through a linearly filtered texture. In each
+ 2x2 block only the bottom-right pixel read the block's own chroma
+ sample. The other three read a blend of two or four samples. Dolby
+ Vision reshapes each chroma sample with the piece of the curve that its
+ own code picks, so a blend picks its piece from a code that no sample
+ holds. Where a curve steps at a pivot, that writes a coloured line
+ along a chroma edge. tonemapx gives all four pixels the block's own
+ sample.
+ .
+ Read every pixel of a block with that sample, at the centre of its
+ texel, in the Dolby Vision kernels and in the Dolby Vision lookup table
+ kernel. On the NVIDIA GPU these patches were tested on, a filtered read
+ at a texel centre equals the texel for every chroma width and height
+ from 1 to 4096. Tone mapping without Dolby Vision keeps the filtered
+ read, and its output does not change.
+ .
+ On synthetic profile 5 frames whose chroma samples alternate between
+ two codes, the direct kernels wrote up to 119 luma and 175 chroma codes
+ from the exact value before this patch, and at most one code after it,
+ for nine RPUs of one to eight pieces. Every sample of those frames is
+ now within one code of tonemapx.
+Author: Streamarr
+Forwarded: no
+Last-Update: 2026-11-29
+---
+Index: FFmpeg/libavfilter/cuda/pixfmt.h
+===================================================================
+--- FFmpeg.orig/libavfilter/cuda/pixfmt.h
++++ FFmpeg/libavfilter/cuda/pixfmt.h
+@@ -234,4 +234,19 @@ static __inline__ __device__ float3 read_tex_px_flt(co
+     return make_float3(px_y * scale, px_uv.x * scale, px_uv.y * scale);
+ }
+ 
++// Reads a pixel with the chroma sample of its own 2x2 block, which the filter's 4:2:0 formats
++// give every block, instead of a blend of neighbouring samples. The read is at the centre of
++// that sample's texel, where the linear filter takes nothing from a neighbour.
++static __inline__ __device__ float3 read_tex_px_own_chroma_flt(const FFCUDAFrame& frame, int x, int y)
++{
++    float ncoord_x = ((float)(x >> 1) + 0.5f) / (float)((frame.width + 1) >> 1);
++    float ncoord_y = ((float)(y >> 1) + 0.5f) / (float)((frame.height + 1) >> 1);
++    float scale = tex_to_code_scale();
++
++    float px_y = tex2D<float>(frame.tex[0], x, y);
++    float2 px_uv = tex2D<float2>(frame.tex[1], ncoord_x, ncoord_y);
++
++    return make_float3(px_y * scale, px_uv.x * scale, px_uv.y * scale);
++}
++
+ #endif /* AVFILTER_CUDA_PIXFMT_H */
+Index: FFmpeg/libavfilter/cuda/tonemap.cu
+===================================================================
+--- FFmpeg.orig/libavfilter/cuda/tonemap.cu
++++ FFmpeg/libavfilter/cuda/tonemap.cu
+@@ -461,6 +461,11 @@ extern "C" {
+     float3 yuv3 = READ(src, x + 1, y + 1);
+ 
+ #define _READER _READ_2X2(read_tex_px_flt)
++
++// Dolby Vision reshapes each chroma sample with the piece its own code picks, so every pixel
++// takes its block's own chroma sample, as tonemapx does. A blend of two samples on either side
++// of a pivot could pick a piece that neither sample takes.
++#define _READER_DOVI _READ_2X2(read_tex_px_own_chroma_flt)
+ 
+ #define _RESHAPE \
+     const float *dovi_params = dovi_buf; \
+@@ -588,15 +593,15 @@ TONEMAP_VARIANT(_itp_d,      _READER,         , _YUV2R
+ TONEMAP_VARIANT(_lum_d,      _READER,         , _YUV2RGB_SRC, _TONEMAP_LUM, _RGB2YUV_SRC, _DITHER, _WRITER)
+ TONEMAP_VARIANT(_itp,        _READER,         , _YUV2RGB_SRC, _TONEMAP_ITP, _RGB2YUV_SRC,        , _WRITER)
+ TONEMAP_VARIANT(_itp_d,      _READER,         , _YUV2RGB_SRC, _TONEMAP_ITP, _RGB2YUV_SRC, _DITHER, _WRITER)
+-TONEMAP_VARIANT(_dovi_max,   _READER, _RESHAPE, _YCC2RGB,     _TONEMAP_MAX, _RGB2YUV,            , _WRITER)
+-TONEMAP_VARIANT(_dovi_max_d, _READER, _RESHAPE, _YCC2RGB,     _TONEMAP_MAX, _RGB2YUV,     _DITHER, _WRITER)
+-TONEMAP_VARIANT(_dovi_rgb,   _READER, _RESHAPE, _YCC2RGB,     _TONEMAP_RGB, _RGB2YUV,            , _WRITER)
+-TONEMAP_VARIANT(_dovi_rgb_d, _READER, _RESHAPE, _YCC2RGB,     _TONEMAP_RGB, _RGB2YUV,     _DITHER, _WRITER)
+-TONEMAP_VARIANT(_dovi_lum,   _READER, _RESHAPE, _YCC2RGB_SRC, _TONEMAP_LUM, _RGB2YUV_SRC,        , _WRITER)
+-TONEMAP_VARIANT(_dovi_lum_d, _READER, _RESHAPE, _YCC2RGB_SRC, _TONEMAP_LUM, _RGB2YUV_SRC, _DITHER, _WRITER)
+-TONEMAP_VARIANT(_dovi_itp,   _READER, _RESHAPE, _YCC2RGB_SRC, _TONEMAP_ITP, _RGB2YUV_SRC,        , _WRITER)
+-TONEMAP_VARIANT(_dovi_itp_d, _READER, _RESHAPE, _YCC2RGB_SRC, _TONEMAP_ITP, _RGB2YUV_SRC, _DITHER, _WRITER)
+-TONEMAP_VARIANT(_dovi_pq,    _READER, _RESHAPE, _YCC2RGB,                 , _RGB2YUV,            , _WRITER)
++TONEMAP_VARIANT(_dovi_max,   _READER_DOVI, _RESHAPE, _YCC2RGB,     _TONEMAP_MAX, _RGB2YUV,            , _WRITER)
++TONEMAP_VARIANT(_dovi_max_d, _READER_DOVI, _RESHAPE, _YCC2RGB,     _TONEMAP_MAX, _RGB2YUV,     _DITHER, _WRITER)
++TONEMAP_VARIANT(_dovi_rgb,   _READER_DOVI, _RESHAPE, _YCC2RGB,     _TONEMAP_RGB, _RGB2YUV,            , _WRITER)
++TONEMAP_VARIANT(_dovi_rgb_d, _READER_DOVI, _RESHAPE, _YCC2RGB,     _TONEMAP_RGB, _RGB2YUV,     _DITHER, _WRITER)
++TONEMAP_VARIANT(_dovi_lum,   _READER_DOVI, _RESHAPE, _YCC2RGB_SRC, _TONEMAP_LUM, _RGB2YUV_SRC,        , _WRITER)
++TONEMAP_VARIANT(_dovi_lum_d, _READER_DOVI, _RESHAPE, _YCC2RGB_SRC, _TONEMAP_LUM, _RGB2YUV_SRC, _DITHER, _WRITER)
++TONEMAP_VARIANT(_dovi_itp,   _READER_DOVI, _RESHAPE, _YCC2RGB_SRC, _TONEMAP_ITP, _RGB2YUV_SRC,        , _WRITER)
++TONEMAP_VARIANT(_dovi_itp_d, _READER_DOVI, _RESHAPE, _YCC2RGB_SRC, _TONEMAP_ITP, _RGB2YUV_SRC, _DITHER, _WRITER)
++TONEMAP_VARIANT(_dovi_pq,    _READER_DOVI, _RESHAPE, _YCC2RGB,                 , _RGB2YUV,            , _WRITER)
+ 
+ __global__ void build_lut(float4 *__restrict__ lut,
+                           float peak,
+@@ -662,6 +667,6 @@ TONEMAP_LUT_VARIANT(     , _READER, _LUT_NODES, _LUT3D
+ }
+ 
+ TONEMAP_LUT_VARIANT(     , _READER, _LUT_NODES, _LUT3D, _WRITER)
+-TONEMAP_LUT_VARIANT(_dovi, _READER, _RESHAPE,    _LUT3D, _WRITER)
++TONEMAP_LUT_VARIANT(_dovi, _READER_DOVI, _RESHAPE,    _LUT3D, _WRITER)
+ 
+ }
