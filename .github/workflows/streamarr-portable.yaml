@@ -255,12 +255,12 @@ jobs:
           python3 streamarr/tests/dvd_lpcm_mpegps.py --ffmpeg "${bin}/ffmpeg"
 
       # Without streamarr-0020 FFmpeg keeps only the first UTF-8 byte of the character that it
-      # peeks at after each line of a UTF-16 text subtitle file. In UTF-16 SubRip with LF or CR
-      # line endings, every line that starts with a character of two to four UTF-8 bytes loses the
-      # rest of it, and the decoder refuses the cue as invalid UTF-8. The check writes SubRip and
-      # ASS cues in UTF-16 LE and BE and in UTF-8, with each line ending, and compares the cues of
-      # a stream copy and of a conversion to WebVTT with what it wrote. linuxarm64 binaries cannot
-      # run on these runners.
+      # peeks at after a line of a UTF-16 text subtitle file. In UTF-16 SubRip with LF or CR line
+      # endings it peeks at the start of each line of cue text, so a cue line that starts with a
+      # character of two to four UTF-8 bytes loses the rest of it, and the decoder refuses the cue
+      # as invalid UTF-8. The check writes SubRip and ASS cues in UTF-16 LE and BE and in UTF-8,
+      # with each line ending, and compares the cues of a stream copy and of a conversion to WebVTT
+      # with what it wrote. linuxarm64 binaries cannot run on these runners.
       - name: Check that FFmpeg reads every byte of each character of UTF-16 subtitles
         if: matrix.target != 'linuxarm64'
         run: |

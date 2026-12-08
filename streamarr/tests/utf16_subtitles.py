@@ -15,9 +15,11 @@ demuxer hands on, and a conversion to WebVTT, which decodes it. Every cue's time
 come out as written.
 
 FFmpeg converts UTF-16 to UTF-8 one character at a time. After each line the SubRip reader peeks
-at the next character. Without streamarr-0020 that peek keeps only the first UTF-8 byte of the
-character. So in UTF-16 with LF or CR line endings, every line that starts with a character of two
-or more UTF-8 bytes loses the rest of it, and the decoder refuses the cue as invalid UTF-8.
+past the line ending, and where no LF follows it, it peeks at the first character of the next
+line. In a file with LF or CR line endings that is where each line of cue text starts. Without
+streamarr-0020 that peek keeps only the first UTF-8 byte of the character, so in UTF-16 a cue line
+that starts with a character of two or more UTF-8 bytes loses the rest of it, and the decoder
+refuses the cue as invalid UTF-8.
 
 Exits 0 when every cue comes out as written, 1 when one does not, or FFmpeg fails or runs for
 more than TIMEOUT_SECONDS.
