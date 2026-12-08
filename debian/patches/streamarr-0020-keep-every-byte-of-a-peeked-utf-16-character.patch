@@ -1,0 +1,37 @@
+Description: avformat/subtitles: keep every UTF-8 byte of a peeked UTF-16 character
+ A text reader converts UTF-16 to UTF-8 one character at a time:
+ ff_text_r8() puts the UTF-8 bytes of the next character in the
+ reader's buffer and returns the first. ff_text_peek_r8() then
+ replaced the buffer with that first byte alone, which dropped the rest
+ of the character.
+ .
+ ff_subtitles_read_line() peeks at the character after each line. In a
+ UTF-16 SubRip file with LF or CR line endings, every line that starts
+ with a character of two to four UTF-8 bytes lost all but the first of
+ them: "Über" was read as c3 62 65 72, and the decoder refused the cue
+ as invalid UTF-8. With CRLF the peek reads the LF, and UTF-8 input is
+ read byte by byte, so neither was affected.
+ .
+ When ff_text_r8() leaves bytes of the character in the buffer, step
+ back to its first byte instead of replacing the buffer.
+Author: Streamarr
+Forwarded: no
+Last-Update: 2026-12-08
+---
+Index: FFmpeg/libavformat/subtitles.c
+===================================================================
+--- FFmpeg.orig/libavformat/subtitles.c
++++ FFmpeg/libavformat/subtitles.c
+@@ -100,7 +100,11 @@ int ff_text_peek_r8(FFTextReader *r)
+     if (r->buf_pos < r->buf_len)
+         return r->buf[r->buf_pos];
+     c = ff_text_r8(r);
+-    if (!avio_feof(r->pb)) {
++    if (r->buf_pos < r->buf_len) {
++        /* ff_text_r8() converted a UTF-16 character to several UTF-8
++         * bytes and returned the first: keep them all */
++        r->buf_pos = 0;
++    } else if (!avio_feof(r->pb)) {
+         r->buf_pos = 0;
+         r->buf_len = 1;
+         r->buf[0] = c;

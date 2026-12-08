@@ -121,3 +121,4 @@ streamarr-0016-choose-the-tonemap-cuda-reshaping-piece-by-its-index.patch
 streamarr-0017-keep-a-tonemap-cuda-sample-on-a-pivot-in-the-piece-above.patch
 streamarr-0018-read-each-tonemap-cuda-block-through-one-macro.patch
 streamarr-0019-give-each-tonemap-cuda-block-its-own-chroma-sample.patch
+streamarr-0020-keep-every-byte-of-a-peeked-utf-16-character.patch
