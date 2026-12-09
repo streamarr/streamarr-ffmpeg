@@ -20,12 +20,12 @@ The cases move audio by a whole frame of 1024 samples, audio by 1008 samples so 
 frame straddles zero, video by one frame, and audio by a whole frame after the input's -ss and -t,
 which the first filtergraph applies.
 
-FFmpeg trims a filtergraph output bound to an encoder to the output file's -ss and -t, and an
-input fed by a demuxed stream to the input file's, and does not trim either without them. Without
-streamarr-0021 every other output and input is trimmed with fields that were never set: from 0,
-with no end. The output that feeds another filtergraph and the input that it feeds both drop every
-frame before zero and the part before zero of a frame that straddles it, and so does an input fed
-by a loopback decoder.
+FFmpeg trims a filtergraph output bound to an encoder to the output file's -ss, -t and -to, and an
+input fed by a demuxed stream to the input file's. Without streamarr-0021 every other output and
+input is trimmed with fields that were never set: from 0, with no end. The output that feeds
+another filtergraph and the input that it feeds both drop every frame before zero, and cut the part
+before zero from an audio frame that straddles it, and so does an input fed by a loopback decoder.
+A video frame that straddles zero is dropped whole.
 
 Exits 0 when every case passes, 1 when one does not, or FFmpeg fails or runs for more than
 TIMEOUT_SECONDS.
