@@ -269,6 +269,21 @@ jobs:
           tar -xJf streamarr-release/*.tar.xz -C "${bin}" ffmpeg
           python3 streamarr/tests/utf16_subtitles.py --ffmpeg "${bin}/ffmpeg"
 
+      # Without streamarr-0021 FFmpeg trims a filtergraph output that feeds another filtergraph,
+      # and an input fed by another filtergraph or by a loopback decoder, from 0. A frame sent
+      # before 0 is dropped, and an audio frame that straddles 0 loses its part before 0, while
+      # the same filters in one filtergraph keep them. The check moves synthetic audio and video
+      # back past 0 and compares the frames that reach the output through linked filtergraphs and
+      # through a loopback decoder with those of one filtergraph. linuxarm64 binaries cannot run
+      # on these runners.
+      - name: Check that frames before zero pass from one filtergraph to the next
+        if: matrix.target != 'linuxarm64'
+        run: |
+          set -euo pipefail
+          bin="$(mktemp -d)"
+          tar -xJf streamarr-release/*.tar.xz -C "${bin}" ffmpeg
+          python3 streamarr/tests/linked_filter_graphs.py --ffmpeg "${bin}/ffmpeg"
+
       - name: Upload the archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
