@@ -7,7 +7,8 @@ Everything is synthetic. The check encodes a test picture with libx264 at 30 fra
 no B-frames, and puts CEA-608 field 1 caption data in an A53 SEI before the slice of each frame,
 then reads the captions as the transcode worker does: the movie source's subcc output, written as
 WebVTT. Every control code is sent twice, on two frames, and two characters follow on each frame,
-so a caption's first character shows four frames after its command.
+so a roll-up or paint-on caption's first character shows four frames after the command that starts
+it.
 
 Roll-up captions start, add a line at each carriage return, are erased, then start again. Each
 cue must start when its screen first shows it: the first cue and the first cue after the erase
@@ -33,8 +34,8 @@ import tempfile
 
 FPS = 30
 DURATION = 28
-# A caption's first character shows four frames after its command: two for the command, sent
-# twice, and two for the preamble address code, sent twice.
+# A roll-up or paint-on caption's first character shows four frames after the command that starts
+# it: two for the command, sent twice, and two for the preamble address code, sent twice.
 CHARACTER = 4 / FPS
 # Cue times are within half a frame: WebVTT writes milliseconds.
 TOLERANCE = 0.5 / FPS
