@@ -284,6 +284,21 @@ jobs:
           tar -xJf streamarr-release/*.tar.xz -C "${bin}" ffmpeg
           python3 streamarr/tests/linked_filter_graphs.py --ffmpeg "${bin}/ffmpeg"
 
+      # Without streamarr-0022 FFmpeg's CEA-608 decoder starts a roll-up or paint-on cue at the
+      # screen's previous capture, which happens only at a carriage return or an erase: the
+      # first cue starts at 0, and the first cue after an erase starts at the erase. The check
+      # encodes its own H.264 with caption data in A53 SEI, reads the captions from the movie
+      # source's subcc output as the transcode worker does, and compares each cue's times with
+      # when its screen first shows it. Pop-on cues keep their times. linuxarm64 binaries cannot
+      # run on these runners.
+      - name: Check that each CEA-608 roll-up and paint-on cue starts at its first character
+        if: matrix.target != 'linuxarm64'
+        run: |
+          set -euo pipefail
+          bin="$(mktemp -d)"
+          tar -xJf streamarr-release/*.tar.xz -C "${bin}" ffmpeg
+          python3 streamarr/tests/cea608_cue_start.py --ffmpeg "${bin}/ffmpeg"
+
       - name: Upload the archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
