@@ -1,0 +1,46 @@
+Description: fftools/ffmpeg_filter: keep frames before zero between filtergraphs
+ insert_trim() leaves a filtergraph end untrimmed only when its start is
+ AV_NOPTS_VALUE and its duration INT64_MAX. ofilter_alloc() and
+ ifilter_alloc() left those fields zeroed, and only two bindings set
+ them: an output bound to an encoder takes the output file's -ss and -t,
+ and an input fed by a demuxed stream takes the input file's. The other
+ bindings kept the zeroes, a trim from 0 with no end:
+ .
+  - an output that feeds another filtergraph (ofilter_bind_ifilter)
+  - an input fed by another filtergraph (ifilter_bind_fg)
+  - an input fed by a loopback decoder (ifilter_bind_dec)
+ .
+ Each of those trims dropped every frame before 0 and cut the part
+ before 0 from a frame that straddled it. Audio that a filtergraph moved
+ back past 0, with asetpts for instance, lost its first samples when the
+ filtergraph's output fed a second filtergraph, while the same filters
+ in one filtergraph kept them.
+ .
+ Allocate every output and input untrimmed. The encoder and demuxer
+ bindings set their trims as before.
+Author: Streamarr
+Forwarded: no
+Last-Update: 2026-12-09
+---
+Index: FFmpeg/fftools/ffmpeg_filter.c
+===================================================================
+--- FFmpeg.orig/fftools/ffmpeg_filter.c
++++ FFmpeg/fftools/ffmpeg_filter.c
+@@ -670,6 +670,8 @@ static OutputFilter *ofilter_alloc(Filte
+     ofp->color_space  = AVCOL_SPC_UNSPECIFIED;
+     ofp->color_range  = AVCOL_RANGE_UNSPECIFIED;
+     ofp->alpha_mode   = AVALPHA_MODE_UNSPECIFIED;
++    ofp->trim_start_us    = AV_NOPTS_VALUE;
++    ofp->trim_duration_us = INT64_MAX;
+     ofilter->index    = fg->nb_outputs - 1;
+ 
+     snprintf(ofp->log_name, sizeof(ofp->log_name), "%co%d",
+@@ -1005,6 +1007,8 @@ static InputFilter *ifilter_alloc(Filter
+     ifp->color_space     = AVCOL_SPC_UNSPECIFIED;
+     ifp->color_range     = AVCOL_RANGE_UNSPECIFIED;
+     ifp->alpha_mode      = AVALPHA_MODE_UNSPECIFIED;
++    ifp->opts.trim_start_us = AV_NOPTS_VALUE;
++    ifp->opts.trim_end_us   = INT64_MAX;
+ 
+     ifp->frame_queue = av_fifo_alloc2(8, sizeof(AVFrame*), AV_FIFO_FLAG_AUTO_GROW);
+     if (!ifp->frame_queue)
