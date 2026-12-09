@@ -1,27 +1,7 @@
 #!/usr/bin/env python3
 """Checks that a scale which converts nothing copies every row of a frame on every thread count.
 
-    python3 streamarr/tests/swscale_noop_copy.py --ffmpeg PATH
-
-Everything is synthetic: testsrc2 pictures, which name no primaries, transfer or matrix. The scale
-filter keeps their size and only declares BT.709 primaries and transfer on its output. The frames
-then differ, so the filter hands them to swscale, but swscale reads unknown primaries and transfer
-as the ones it converts to, so its graph converts nothing and copies the frame in slices on its
-threads. One case runs the transcode worker's own scale for a source whose only tag is limited
-range and whose matrix the worker assumes to be BT.709.
-
-Each case runs three pictures through that scale and compares them byte for byte with the same
-pictures without it. The thread counts make slices whose height is not a multiple of the format's
-vertical chroma subsampling: 720 lines over 16 threads are slices of 45, over 32 of 23, and 1080
-lines over 24 are slices of 45. Without streamarr-0023 swscale cuts the copy's slices on any line,
-and each slice that starts on an odd line leaves one chroma row of 4:2:0 unwritten: rows 44, 89,
-134 and so on hold whatever the output buffer held, often zeros, a green line every 90 lines. Two
-controls pass with or without the patch: 720 lines over 12 threads, slices of 60, and 4:2:2,
-which has no vertical subsampling.
-
-Exits 0 when every case copies every row, 1 when one does not, or FFmpeg fails or runs for more
-than TIMEOUT_SECONDS.
-"""
+    python3 streamarr/tests/swscale_noop_copy.py --ffmpeg PATH"""
 import argparse
 import subprocess
 import sys
@@ -30,7 +10,9 @@ import sys
 WORKER_SCALE = ("setparams=range=tv,scale=-2:{height}:in_color_matrix=bt709:out_color_matrix=bt709"
                 ":out_range=tv:out_primaries=bt709:out_transfer=bt709:threads={threads}")
 BARE_SCALE = "scale=-2:{height}:out_primaries=bt709:out_transfer=bt709:threads={threads}"
-# (pixel format, width, height, threads, scale)
+# (pixel format, width, height, threads, scale). Each scale only declares primaries and transfer
+# on testsrc2 pictures that name none. The threads cut slices of 45 or 23 lines; the last two
+# cases are controls, slices of 60 lines and 4:2:2, which pass with or without the patch.
 CASES = [
     ("yuv420p", 1280, 720, 16, BARE_SCALE),
     ("yuv420p", 1280, 720, 32, BARE_SCALE),
