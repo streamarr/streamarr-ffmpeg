@@ -299,6 +299,17 @@ jobs:
           tar -xJf streamarr-release/*.tar.xz -C "${bin}" ffmpeg
           python3 streamarr/tests/cea608_cue_start.py --ffmpeg "${bin}/ffmpeg"
 
+      # Without streamarr-0023 a scale that converts nothing copies 4:2:0 frames in slices cut on
+      # odd lines, and leaves a chroma row unwritten every two slices: a green line every 90 lines
+      # at 720 lines over 16 threads. linuxarm64 binaries cannot run on these runners.
+      - name: Check that a scale which converts nothing copies every chroma row
+        if: matrix.target != 'linuxarm64'
+        run: |
+          set -euo pipefail
+          bin="$(mktemp -d)"
+          tar -xJf streamarr-release/*.tar.xz -C "${bin}" ffmpeg
+          python3 streamarr/tests/swscale_noop_copy.py --ffmpeg "${bin}/ffmpeg"
+
       - name: Upload the archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
