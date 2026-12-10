@@ -1,0 +1,75 @@
+Description: avcodec/ccaption_dec: start a roll-up or paint-on cue at its first character
+ Outside real-time mode the decoder captures the displayed screen only
+ at a carriage return or an erase of displayed memory, and each cue
+ starts at the capture before it. A roll-up or paint-on cue whose screen
+ was empty at that capture therefore started too early. The first cue
+ started at 0, because no capture came before it. The first cue after
+ an erase started at the erase, not when its first character arrived.
+ .
+ Note the time of the caption pair that turns the empty displayed
+ screen into a screen with text, and start a cue outside pop-on mode no
+ earlier than that. A cue whose screen still held text at the capture
+ before it keeps its start. Pop-on cues and real-time mode keep their
+ times: in pop-on mode the text is loaded into the hidden screen, and a
+ cue starts when the end of caption command shows it.
+Author: Streamarr
+Forwarded: no
+Last-Update: 2026-12-09
+---
+Index: FFmpeg/libavcodec/ccaption_dec.c
+===================================================================
+--- FFmpeg.orig/libavcodec/ccaption_dec.c
++++ FFmpeg/libavcodec/ccaption_dec.c
+@@ -272,6 +272,8 @@ typedef struct CCaptionSubContext {
+     int rollup;
+     enum cc_mode mode;
+     int64_t buffer_time[2];
++    /* time the displayed screen last went from empty to holding text */
++    int64_t fill_time;
+     int screen_touched;
+     int64_t last_real_time;
+     uint8_t prev_cmd[2];
+@@ -291,6 +293,7 @@ static av_cold int init_decoder(AVCodecContext *avctx)
+     ctx->bg_color = CCCOL_BLACK;
+     ctx->rollup = 2;
+     ctx->cursor_row = 10;
++    ctx->fill_time = AV_NOPTS_VALUE;
+     return ff_ass_subtitle_header(avctx, "Monospace",
+                                  ASS_DEFAULT_FONT_SIZE,
+                                  ASS_DEFAULT_COLOR,
+@@ -327,6 +330,7 @@ static av_cold void flush_decoder(AVCodecContext *avctx)
+     ctx->cursor_charset = 0;
+     ctx->active_screen = 0;
+     ctx->last_real_time = 0;
++    ctx->fill_time = AV_NOPTS_VALUE;
+     ctx->screen_touched = 0;
+     ctx->buffer_changed = 0;
+     if (!(avctx->flags2 & AV_CODEC_FLAG2_RO_FLUSH_NOOP))
+@@ -868,6 +872,8 @@ static int decode(AVCodecContext *avctx, AVSubtitle *sub,
+ 
+     for (i = 0; i < len; i += 3) {
+         uint8_t hi, cc_type = bptr[i] & 1;
++        struct Screen *screen = ctx->screen + ctx->active_screen;
++        int screen_was_empty = !screen->row_used;
+ 
+         if (ctx->data_field < 0)
+             ctx->data_field = cc_type;
+@@ -882,6 +888,9 @@ static int decode(AVCodecContext *avctx, AVSubtitle *sub,
+         if (ret < 0)
+             return ret;
+ 
++        if (screen_was_empty && screen->row_used)
++            ctx->fill_time = in_time;
++
+         if (!ctx->buffer_changed)
+             continue;
+         ctx->buffer_changed = 0;
+@@ -894,6 +903,8 @@ static int decode(AVCodecContext *avctx, AVSubtitle *sub,
+         if (ctx->buffer[bidx].str[0] || ctx->real_time) {
+             ff_dlog(avctx, "cdp writing data (%s)\n", ctx->buffer[bidx].str);
+             start_time = ctx->buffer_time[0];
++            if (!ctx->real_time && ctx->mode != CCMODE_POPON)
++                start_time = FFMAX(ctx->buffer_time[0], ctx->fill_time);
+             sub->pts = start_time;
+             end_time = ctx->buffer_time[1];
+             if (!ctx->real_time)
