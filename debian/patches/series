@@ -124,3 +124,4 @@ streamarr-0019-give-each-tonemap-cuda-block-its-own-chroma-sample.patch
 streamarr-0020-keep-every-byte-of-a-peeked-utf-16-character.patch
 streamarr-0021-keep-frames-before-zero-between-filtergraphs.patch
 streamarr-0022-start-each-roll-up-and-paint-on-cue-at-its-first-character.patch
+streamarr-0023-align-the-slices-of-a-no-op-scale-to-chroma-rows.patch

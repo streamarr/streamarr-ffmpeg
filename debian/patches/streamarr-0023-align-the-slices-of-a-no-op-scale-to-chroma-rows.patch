@@ -1,0 +1,30 @@
+Description: swscale/graph: align the slices of a no-op copy to chroma rows
+ When a scale converts nothing, for example when it only declares
+ BT.709 primaries and transfer on frames that name none, init_passes()
+ copies the frame in slices aligned to 1 line, and run_copy() copies
+ h >> vshift chroma rows from y >> vshift, so each slice that starts on
+ an odd line leaves one row of 4:2:0 chroma unwritten. At 720 lines
+ over 16 threads, FFmpeg's default on a host with 15 or more CPUs, that
+ is chroma rows 44, 89, 134 and so on: a green line every 90 lines in
+ every picture.
+ .
+ Align the copy's slices to the format's vertical chroma subsampling
+ with ff_fmt_align(), as the legacy scale passes already align theirs.
+Author: Streamarr
+Forwarded: no
+Last-Update: 2026-12-09
+---
+Index: FFmpeg/libswscale/graph.c
+===================================================================
+--- FFmpeg.orig/libswscale/graph.c
++++ FFmpeg/libswscale/graph.c
+@@ -746,7 +746,8 @@ static int init_passes(SwsGraph *graph)
+ 
+         /* Add threaded memcpy pass */
+         ret = ff_sws_graph_add_pass(graph, dst.format, dst.width, dst.height,
+-                                    pass, 1, NULL, run_copy, &pass);
++                                    pass, ff_fmt_align(dst.format), NULL,
++                                    run_copy, &pass);
+         if (ret < 0)
+             return ret;
+     }
