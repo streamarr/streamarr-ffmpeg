@@ -10,6 +10,8 @@ import subprocess
 import sys
 import tempfile
 
+from ffmpeg_cli import TIMEOUT_SECONDS, ffmpeg_run
+
 # FFmpeg's output buffer (IO_BUFFER_SIZE in libavformat/avio.c). movenc fills in each box's size
 # by seeking back to the box after writing it, and on a pipe it can seek back only within this
 # buffer.
@@ -46,20 +48,6 @@ CASES = [
     Case("moov in the header, 70 copies", "moov", 70, False, "cmaf+skip_trailer+frag_keyframe",
          [], True),
 ]
-# Each run takes well under a second. A run that does not end is a failure, not a reason to wait
-# for the job's timeout.
-TIMEOUT_SECONDS = 120
-
-
-def ffmpeg_run(ffmpeg, arguments):
-    result = subprocess.run([ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error"] + arguments,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            timeout=TIMEOUT_SECONDS)
-    if result.returncode != 0:
-        log = result.stderr.decode("utf-8", "replace").strip().splitlines()
-        raise RuntimeError("FFmpeg exited with %d: %s" % (result.returncode,
-                                                          log[0] if log else ""))
-    return result.stdout
 
 
 def write_source(ffmpeg, path):
