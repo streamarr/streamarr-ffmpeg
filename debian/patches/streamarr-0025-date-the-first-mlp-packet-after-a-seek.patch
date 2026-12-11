@@ -1,0 +1,37 @@
+Description: avcodec/mlp_parser: date the first packet from its major sync
+ After a Matroska seek, the MLP and TrueHD parser can discard several
+ blocks before it finds a major sync. Since it returns no packet for
+ those blocks, av_parser_parse2() still holds the first block's time
+ and position when the parser emits the sync.
+ .
+ Look up the input packet containing the first byte of the access unit.
+ Account for the discarded bytes in the frame and packet offsets. The
+ start can be in the previous input when the sync header is split.
+ .
+ Hendrik Leppkes and Jan Ekström proposed fetching a new timestamp on
+ resync in 2022. Use the byte offset here because a fetch on the next
+ call would use the end of a split header.
+Author: Streamarr
+Bug: https://trac.ffmpeg.org/ticket/9428
+Origin: other, https://ffmpeg.org/pipermail/ffmpeg-devel/2022-March/293778.html
+Forwarded: no
+Last-Update: 2026-12-11
+---
+Index: FFmpeg/libavcodec/mlp_parser.c
+===================================================================
+--- FFmpeg.orig/libavcodec/mlp_parser.c
++++ FFmpeg/libavcodec/mlp_parser.c
+@@ -97,7 +97,13 @@ static int mlp_parse(AVCodecParserContext *s,
+                 return ret;
+             }
+
++            if (buf_size) {
++                // The discarded bytes produced no frame to advance the timestamp.
++                ff_fetch_timestamp(s, i - 7, 0, 0);
++                s->next_frame_offset += buf_size;
++                s->offset += buf_size;
++            }
+             return i - 7;
+         }
+
+         if (mp->bytes_left == 0) {
