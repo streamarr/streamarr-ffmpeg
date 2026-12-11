@@ -19,14 +19,20 @@ Description: avformat/movenc: write the moov and large moofs whole on non-seekab
  Write the initial moov, and each moof that does not fit in the rest of
  the output buffer, to a dynamic buffer, fill in its sizes there and
  write it whole, as mov_write_mfra_tag() already does for the mfra. tfhd
- base data offsets still count from the start of the output. A fragment
- flush now returns the error of its moof instead of ignoring it, so a
- failed dynamic buffer stops the muxer instead of leaving a partial box.
+ base data offsets still count from the start of the output.
  .
- Upstream FFmpeg made the same change on master. No release has it yet:
- 07eeb0df648d ("avformat/movenc: stage large moof boxes on non-seekable
- output") for the moof, and ff4960fd5a97 ("avformat/movenc: buffer the
- initial moov on nonseekable output") for the moov.
+ A dynamic buffer can fail to grow after the ftyp, a sidx or a prft has
+ gone out ahead of its box. A fragment flush now returns that error, and
+ the muxer returns it again from every later packet, flush and trailer,
+ so a failed flush stops the job instead of finishing the file without
+ the box.
+ .
+ Upstream FFmpeg made the same changes on master. No release has them
+ yet: 07eeb0df648d ("avformat/movenc: stage large moof boxes on
+ non-seekable output") for the moof, ff4960fd5a97 ("avformat/movenc:
+ buffer the initial moov on nonseekable output") for the moov, and the
+ flush error part of 82e6b1229a0d ("avformat/movenc: propagate sizing
+ and write errors").
 Author: Streamarr
 Origin: backport, https://github.com/FFmpeg/FFmpeg/commit/07eeb0df648dcbb09f66841a8e5807bd8aa8b7cb
 Forwarded: not-needed
@@ -36,18 +42,17 @@ Index: FFmpeg/libavformat/movenc.c
 ===================================================================
 --- FFmpeg.orig/libavformat/movenc.c
 +++ FFmpeg/libavformat/movenc.c
-@@ -5278,7 +5278,41 @@ static int mov_write_moov_tag(AVIOContext *pb, MOVMuxC
- 
+@@ -5279,6 +5279,40 @@ static int mov_write_moov_tag(AVIOContext *pb, MOVMuxContext *mov,
      return update_size(pb, pos);
  }
-+
+ 
 +/* Write the box staged in *staged to pb and free *staged, or return its write error. */
 +static int mov_write_staged_box(AVIOContext *pb, AVIOContext **staged)
 +{
 +    uint8_t *buf;
 +    int size = avio_get_dyn_buf(*staged, &buf);
 +    int ret = (*staged)->error < 0 ? (*staged)->error : size;
- 
++
 +    if (ret >= 0)
 +        avio_write(pb, buf, size);
 +    ffio_free_dyn_buf(staged);
@@ -78,7 +83,7 @@ Index: FFmpeg/libavformat/movenc.c
  static void param_write_int(AVIOContext *pb, const char *name, int value)
  {
      avio_printf(pb, "<param name=\"%s\" value=\"%d\" valuetype=\"data\"/>\n", name, value);
-@@ -5693,15 +5727,15 @@ static int mov_write_traf_tag(AVIOContext *pb, MOVMuxC
+@@ -5693,15 +5727,15 @@ static int mov_write_tfdt_tag(AVIOContext *pb, MOVTrack *track)
  }
  
  static int mov_write_traf_tag(AVIOContext *pb, MOVMuxContext *mov,
@@ -97,7 +102,7 @@ Index: FFmpeg/libavformat/movenc.c
      if (mov->mode != MODE_ISM)
          mov_write_tfdt_tag(pb, track);
      for (i = 1; i < track->entry; i++) {
-@@ -5729,13 +5763,14 @@ static int mov_write_traf_tag(AVIOContext *pb, MOVMuxC
+@@ -5729,13 +5763,14 @@ static int mov_write_traf_tag(AVIOContext *pb, MOVMuxContext *mov,
      }
  
      if (track->cenc.aes_ctr && (mov->flags & FF_MOV_FLAG_FRAGMENT))
@@ -114,7 +119,7 @@ Index: FFmpeg/libavformat/movenc.c
  {
      int64_t pos = avio_tell(pb);
      int i;
-@@ -5753,7 +5788,7 @@ static int mov_write_moof_tag_internal(AVIOContext *pb
+@@ -5753,7 +5788,7 @@ static int mov_write_moof_tag_internal(AVIOContext *pb, MOVMuxContext *mov,
              continue;
          if (track->cenc.aes_ctr && (mov->flags & FF_MOV_FLAG_FRAGMENT))
              mov_write_pssh_tag(pb, track->st);
@@ -123,7 +128,7 @@ Index: FFmpeg/libavformat/movenc.c
      }
  
      return update_size(pb, pos);
-@@ -5916,7 +5951,7 @@ static int mov_write_moof_tag(AVIOContext *pb, MOVMuxC
+@@ -5916,7 +5951,7 @@ static int mov_write_moof_tag(AVIOContext *pb, MOVMuxContext *mov, int tracks,
  
      if ((ret = ffio_open_null_buf(&avio_buf)) < 0)
          return ret;
@@ -132,7 +137,7 @@ Index: FFmpeg/libavformat/movenc.c
      moof_size = ffio_close_null_buf(avio_buf);
      if (moof_size < 0)
          return moof_size;
-@@ -5939,7 +5974,19 @@ static int mov_write_moof_tag(AVIOContext *pb, MOVMuxC
+@@ -5939,7 +5974,19 @@ static int mov_write_moof_tag(AVIOContext *pb, MOVMuxContext *mov, int tracks,
          }
      }
  
@@ -153,7 +158,16 @@ Index: FFmpeg/libavformat/movenc.c
  }
  
  static int mov_write_tfra_tag(AVIOContext *pb, MOVTrack *track)
-@@ -6585,7 +6632,7 @@ static int mov_flush_fragment(AVFormatContext *s, int 
+@@ -6497,7 +6544,7 @@ static int mov_finish_fragment(MOVMuxContext *mov, MOVTrack *track,
+     return 0;
+ }
+ 
+-static int mov_flush_fragment(AVFormatContext *s, int force)
++static int mov_flush_fragment_internal(AVFormatContext *s, int force)
+ {
+     MOVMuxContext *mov = s->priv_data;
+     int i, first_track = -1;
+@@ -6585,7 +6632,7 @@ static int mov_flush_fragment(AVFormatContext *s, int force)
          if (mov->flags & FF_MOV_FLAG_DELAY_MOOV &&
              !(mov->flags & FF_MOV_FLAG_HYBRID_FRAGMENTED))
              mov_write_identification(s->pb, s);
@@ -162,7 +176,7 @@ Index: FFmpeg/libavformat/movenc.c
              return ret;
  
          if (mov->flags & FF_MOV_FLAG_DELAY_MOOV) {
-@@ -6674,7 +6721,8 @@ static int mov_flush_fragment(AVFormatContext *s, int 
+@@ -6674,7 +6721,8 @@ static int mov_flush_fragment(AVFormatContext *s, int force)
          if (write_moof) {
              avio_write_marker(s->pb, AV_NOPTS_VALUE, AVIO_DATA_MARKER_FLUSH_POINT);
  
@@ -172,7 +186,52 @@ Index: FFmpeg/libavformat/movenc.c
              mov->fragments++;
  
              if (track->cenc.aes_ctr)
-@@ -8558,7 +8606,7 @@ static int mov_write_header(AVFormatContext *s)
+@@ -6707,6 +6755,18 @@ static int mov_flush_fragment(AVFormatContext *s, int force)
+     return 0;
+ }
+ 
++/* A failed flush may have written part of a box or consumed samples, so the
++ * file cannot be finished; return the same error from then on. */
++static int mov_flush_fragment(AVFormatContext *s, int force)
++{
++    MOVMuxContext *mov = s->priv_data;
++    int ret = mov->flush_error;
++
++    if (!ret && (ret = mov_flush_fragment_internal(s, force)) < 0)
++        mov->flush_error = ret;
++    return ret;
++}
++
+ static int mov_auto_flush_fragment(AVFormatContext *s, int force)
+ {
+     MOVMuxContext *mov = s->priv_data;
+@@ -7260,7 +7320,8 @@ static int mov_write_single_packet(AVFormatContext *s, AVPacket *pkt)
+                     trk->end_pts = pkt->dts;
+                 trk->end_reliable = 1;
+             }
+-            mov_auto_flush_fragment(s, 0);
++            if ((ret = mov_auto_flush_fragment(s, 0)) < 0)
++                return ret;
+         }
+     }
+ 
+@@ -7369,8 +7430,14 @@ static int mov_write_packet(AVFormatContext *s, AVPacket *pkt)
+     MOVMuxContext *mov = s->priv_data;
+     MOVTrack *trk;
+ 
++    if (mov->flush_error)
++        return mov->flush_error;
++
+     if (!pkt) {
+-        mov_flush_fragment(s, 1);
++        int ret = mov_flush_fragment(s, 1);
++
++        if (ret < 0)
++            return ret;
+         return 1;
+     }
+ 
+@@ -8558,7 +8625,7 @@ static int mov_write_header(AVFormatContext *s)
  
      if (mov->flags & FF_MOV_FLAG_EMPTY_MOOV &&
          !(mov->flags & FF_MOV_FLAG_DELAY_MOOV)) {
@@ -181,3 +240,45 @@ Index: FFmpeg/libavformat/movenc.c
              return ret;
          mov->moov_written = 1;
          if (mov->flags & FF_MOV_FLAG_GLOBAL_SIDX)
+@@ -8684,6 +8751,9 @@ static int mov_write_trailer(AVFormatContext *s)
+     int i;
+     int64_t moov_pos;
+ 
++    if (mov->flush_error)
++        return mov->flush_error;
++
+     /*
+      * Before actually writing the trailer, make sure that there are no
+      * dangling subtitles, that need a terminating sample.
+@@ -8716,7 +8786,8 @@ static int mov_write_trailer(AVFormatContext *s)
+     if (!(mov->flags & FF_MOV_FLAG_FRAGMENT) ||
+         mov->flags & FF_MOV_FLAG_HYBRID_FRAGMENTED) {
+         if (mov->flags & FF_MOV_FLAG_HYBRID_FRAGMENTED) {
+-            mov_auto_flush_fragment(s, 1);
++            if ((res = mov_auto_flush_fragment(s, 1)) < 0)
++                return res;
+             mov->mdat_size = avio_tell(pb) - mov->mdat_pos - 8;
+             for (i = 0; i < mov->nb_tracks; i++) {
+                 MOVTrack *track = &mov->tracks[i];
+@@ -8776,7 +8847,8 @@ static int mov_write_trailer(AVFormatContext *s)
+ 
+         res = 0;
+     } else {
+-        mov_auto_flush_fragment(s, 1);
++        if ((res = mov_auto_flush_fragment(s, 1)) < 0)
++            return res;
+         for (i = 0; i < mov->nb_tracks; i++)
+            mov->tracks[i].data_offset = 0;
+         if (mov->flags & FF_MOV_FLAG_GLOBAL_SIDX) {
+Index: FFmpeg/libavformat/movenc.h
+===================================================================
+--- FFmpeg.orig/libavformat/movenc.h
++++ FFmpeg/libavformat/movenc.h
+@@ -219,6 +219,7 @@ typedef struct MOVMuxContext {
+     int iods_audio_profile;
+ 
+     int moov_written;
++    int flush_error;
+     int fragments;
+     int max_fragment_duration;
+     int min_fragment_duration;
