@@ -1,12 +1,14 @@
 Description: avcodec/mlp_parser: date the first packet from its major sync
- After a Matroska seek, the MLP and TrueHD parser can discard several
- blocks before it finds a major sync. Since it returns no packet for
- those blocks, av_parser_parse2() still holds the first block's time
+ At a seek or at file open, the MLP and TrueHD parser can discard
+ several blocks before it finds a major sync. It returns no packet for
+ those blocks, so av_parser_parse2() still holds the first block's time
  and position when the parser emits the sync.
  .
  Look up the input packet containing the first byte of the access unit.
- Account for the discarded bytes in the frame and packet offsets. The
- start can be in the previous input when the sync header is split.
+ Use its absolute start for the frame offset, including after a lost
+ sync. When a PES starts with complete access units before that sync,
+ advance the PES timestamp by their duration. Subsequent access units
+ in the same PES still get their times from the demuxer.
  .
  Hendrik Leppkes and Jan Ekström proposed fetching a new timestamp on
  resync in 2022. Use the byte offset here because a fetch on the next
@@ -21,17 +23,86 @@ Index: FFmpeg/libavcodec/mlp_parser.c
 ===================================================================
 --- FFmpeg.orig/libavcodec/mlp_parser.c
 +++ FFmpeg/libavcodec/mlp_parser.c
-@@ -97,7 +97,13 @@ static int mlp_parse(AVCodecParserContext *s,
+@@ -27,6 +27,7 @@
+ #include <stdint.h>
+
+ #include "libavutil/internal.h"
++#include "libavutil/mathematics.h"
+ #include "get_bits.h"
+ #include "parser.h"
+ #include "mlp_parse.h"
+@@ -40,10 +41,28 @@
+     int bytes_left;
+
+     int in_sync;
++    int skipped_units;
+
+     int num_substreams;
+ } MLPParseContext;
+
++/* A PES timestamp belongs to its first access unit. Count only a prefix
++ * consisting entirely of complete units in the packet containing the sync. */
++static int count_units(const uint8_t *buf, int size)
++{
++    int count = 0;
++
++    while (size >= 6) {
++        int len = (AV_RB16(buf) & 0xfff) * 2;
++        if (len < 6 || len > size)
++            return 0;
++        buf  += len;
++        size -= len;
++        count++;
++    }
++    return size ? 0 : count;
++}
++
+ static av_cold int mlp_init(AVCodecParserContext *s)
+ {
+     ff_mlp_init_crc();
+@@ -73,6 +92,8 @@
+         next = buf_size;
+     } else {
+         if (!mp->in_sync) {
++            int64_t start;
++
+             // Not in sync - find a major sync header
+
+             for (i = 0; i < buf_size; i++) {
+@@ -97,6 +118,17 @@
                  return ret;
              }
 
-+            if (buf_size) {
-+                // The discarded bytes produced no frame to advance the timestamp.
++            // The header can start in the previous input. A failed parity
++            // check can also have consumed a byte outside the combined data.
++            start = s->cur_offset + (i - 7);
++            mp->skipped_units = 0;
++            if (start != s->next_frame_offset) {
 +                ff_fetch_timestamp(s, i - 7, 0, 0);
-+                s->next_frame_offset += buf_size;
-+                s->offset += buf_size;
++                s->offset += start - s->next_frame_offset;
++                s->next_frame_offset = start;
++                if (s->offset > 0 && s->offset <= buf_size)
++                    mp->skipped_units = count_units(buf + (buf_size - s->offset), s->offset);
 +            }
              return i - 7;
          }
 
-         if (mp->bytes_left == 0) {
+@@ -176,6 +208,18 @@
+         avctx->frame_size =
+         s->duration = mh.access_unit_size;
+
++        if (mp->skipped_units && mh.group1_samplerate > 0 &&
++            avctx->pkt_timebase.num > 0 && avctx->pkt_timebase.den > 0) {
++            int64_t delta = av_rescale_q(mp->skipped_units,
++                                         (AVRational){ mh.access_unit_size, mh.group1_samplerate },
++                                         avctx->pkt_timebase);
++            if (s->pts != AV_NOPTS_VALUE)
++                s->pts = av_sat_add64(s->pts, delta);
++            if (s->dts != AV_NOPTS_VALUE)
++                s->dts = av_sat_add64(s->dts, delta);
++        }
++        mp->skipped_units = 0;
++
+         av_channel_layout_uninit(&avctx->ch_layout);
+         if (mh.stream_type == 0xbb) {
+             /* MLP stream */

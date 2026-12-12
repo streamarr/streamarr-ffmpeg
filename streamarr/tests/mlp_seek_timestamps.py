@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""Check the first TrueHD and MLP packets and decoded samples after a Matroska seek.
+"""Check TrueHD and MLP packet timing at a seek and at the start of a clip.
 
-    python3 streamarr/tests/mlp_seek_timestamps.py --ffmpeg PATH"""
+    python3 streamarr/tests/mlp_seek_timestamps.py --ffmpeg PATH --ffprobe PATH"""
 import argparse
 import collections
+import json
 import os
 import subprocess
 import sys
 import tempfile
 
-from ffmpeg_cli import ffmpeg_run
+from ffmpeg_cli import TIMEOUT_SECONDS, ffmpeg_run
 
 # A video keyframe sets the seek point independently of the audio. The encoder writes
 # a major sync every 16 access units. At 48 kHz the 3 s seek lands on one (control).
@@ -22,6 +23,7 @@ CASES = [
     Case(96000, 3000, 288000),
 ]
 Frame = collections.namedtuple("Frame", "dts pts duration size crc")
+Packet = collections.namedtuple("Packet", "pts dts pos size digest key")
 
 
 def write_source(ffmpeg, source, codec, case):
@@ -53,7 +55,22 @@ def read_audio(ffmpeg, source, rate, seek_ms=None):
     return packets, pcm
 
 
-def check(ffmpeg, source, case):
+def probe(ffprobe, source, raw=False, seek_ms=None):
+    # Keep video selected during the seek. Selecting only audio seeks to an earlier
+    # audio keyframe, bypassing the discarded blocks.
+    options = ["-fflags", "+noparse+nofillin"] if raw else []
+    if seek_ms is not None:
+        options += ["-read_intervals", "%.3f%%+0.050" % (seek_ms / 1000)]
+    output = subprocess.check_output([ffprobe, "-v", "error"] + options + [
+        "-show_packets", "-show_data_hash", "sha256", "-show_entries",
+        "packet=codec_type,pts,dts,pos,size,data_hash,flags", "-of", "json", source],
+        timeout=TIMEOUT_SECONDS)
+    return [Packet(p["pts"], p.get("dts"), p.get("pos"), int(p["size"]), p["data_hash"],
+                   "K" in p["flags"])
+            for p in json.loads(output)["packets"] if p["codec_type"] == "audio"]
+
+
+def check_seek(ffmpeg, ffprobe, source, case):
     packets, pcm = read_audio(ffmpeg, source, case.rate)
     sought, decoded = read_audio(ffmpeg, source, case.rate, case.seek_ms)
     # These sources have 40 samples per access unit at 44.1 and 48 kHz, 80 at 96 kHz.
@@ -80,26 +97,96 @@ def check(ffmpeg, source, case):
     if decoded[0].pts != first_pts or decoded[1].pts != first_pts + decoded[0].duration:
         raise RuntimeError("first decoded timestamps are %d and %d for sample %d" %
                            (decoded[0].pts, decoded[1].pts, case.sync_sample))
+    blocks = probe(ffprobe, source, raw=True)
+    after = probe(ffprobe, source, seek_ms=case.seek_ms)
+    if not after or after[0].digest != blocks[index].digest:
+        raise RuntimeError("ffprobe missed the expected major sync")
+    if after[0].pos != blocks[index].pos or after[0].pos is None:
+        raise RuntimeError("sync position %s, expected block at %s" %
+                           (after[0].pos, blocks[index].pos))
+
+
+def check_clip(ffmpeg, ffprobe, directory, source, codec):
+    """Cut between syncs and compare a sequential read with the unparsed blocks."""
+    clip = os.path.join(directory, "clip.mkv")
+    copy = ["-i", source, "-ss", "0.002", "-map", "0:a", "-c:a", "copy", "-copyinkf", "-y"]
+    ffmpeg_run(ffmpeg, copy + [clip])
+    blocks = probe(ffprobe, clip, raw=True)
+    sync = next((i for i, block in enumerate(blocks) if block.key), None)
+    if not sync:
+        raise RuntimeError("the clip needs non-sync blocks before its first major sync")
+    parsed = probe(ffprobe, clip)
+    if len(parsed) != len(blocks) - sync:
+        raise RuntimeError("unexpected number of Matroska packets after sync")
+    for block, packet in zip(blocks[sync:], parsed):
+        if packet != block._replace(dts=block.pts):
+            raise RuntimeError("Matroska block %s, parsed %s" % (block, packet))
+    print("%s Matroska clip: ok" % codec)
+    if codec == "truehd":
+        for payload in (1, 2930):
+            ts = os.path.join(directory, "clip.m2ts")
+            ffmpeg_run(ffmpeg, copy + ["-pes_payload_size", str(payload), ts])
+            check_pes(ffprobe, ts, blocks, sync, payload)
+            print("TrueHD MPEG-TS clip, pes_payload_size %d: ok" % payload)
+
+
+def check_pes(ffprobe, ts, blocks, sync, payload):
+    """The same access units now share PES packets. Only the first gets the PES PTS."""
+    parsed = probe(ffprobe, ts)
+    if len(parsed) != len(blocks) - sync:
+        raise RuntimeError("unexpected number of MPEG-TS packets after sync")
+    index = 0
+    for pes in probe(ffprobe, ts, raw=True):
+        start = index
+        remaining = pes.size
+        while remaining > 0:
+            unit = blocks[index]
+            remaining -= unit.size
+            if index >= sync:
+                # 40 samples at 48 kHz span 75 ticks on the 90 kHz PES clock.
+                pts = pes.pts + (index - start) * 75
+                pos = pes.pos if index == start or index == sync else None
+                packet = parsed[index - sync]
+                expected = (pts, pts, pos, unit.digest)
+                if (packet.pts, packet.dts, packet.pos, packet.digest) != expected:
+                    raise RuntimeError("PES at %s, unit %d expected PTS/DTS %d and pos %s, got %s" %
+                                       (pes.pos, index - start, pts, pos, packet))
+            index += 1
+        if remaining:
+            raise RuntimeError("muxer split an access unit across PES packets")
+        if start <= sync < index:
+            if (start == sync) != (payload == 1) or index <= sync + 1:
+                raise RuntimeError("unexpected grouping in the PES containing the major sync")
+    if index != len(blocks):
+        raise RuntimeError("PES payloads do not cover every access unit")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--ffmpeg", required=True)
+    parser.add_argument("--ffprobe", help="defaults to ffprobe beside ffmpeg")
     arguments = parser.parse_args()
+    ffprobe = arguments.ffprobe or os.path.join(os.path.dirname(arguments.ffmpeg), "ffprobe")
     failures = 0
     with tempfile.TemporaryDirectory() as directory:
         source = os.path.join(directory, "source.mkv")
         for codec in ("truehd", "mlp"):
             for case in CASES:
                 name = "%s at %d Hz, seek to %d ms" % (codec, case.rate, case.seek_ms)
+                write_source(arguments.ffmpeg, source, codec, case)
                 try:
-                    write_source(arguments.ffmpeg, source, codec, case)
-                    check(arguments.ffmpeg, source, case)
-                except (RuntimeError, subprocess.TimeoutExpired) as error:
+                    check_seek(arguments.ffmpeg, ffprobe, source, case)
+                except (RuntimeError, subprocess.SubprocessError) as error:
                     failures += 1
                     print("%s: WRONG, %s" % (name, error))
                 else:
                     print("%s: ok" % name)
+                if case.rate == 48000 and case.seek_ms == 3030:
+                    try:
+                        check_clip(arguments.ffmpeg, ffprobe, directory, source, codec)
+                    except (RuntimeError, subprocess.SubprocessError) as error:
+                        failures += 1
+                        print("%s clip: WRONG, %s" % (codec, error))
     sys.exit(1 if failures else 0)
 
 
