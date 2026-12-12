@@ -1,0 +1,150 @@
+Description: avcodec/mlp_parser: date the first packet from its major sync
+ At a seek or at file open, the MLP and TrueHD parser can discard
+ several blocks before it finds a major sync. It returns no packet for
+ those blocks, so av_parser_parse2() still holds the first block's time
+ and position when the parser emits the sync.
+ .
+ Look up the input packet containing the first byte of the access unit.
+ Use its absolute start for the frame offset, including after a lost
+ sync. When a PES starts with complete access units before that sync,
+ advance the PES timestamp by their duration. Keep its start and
+ timestamps through untimed fragments with the same file position.
+ Report the position once and let the demuxer date later units.
+ .
+ Hendrik Leppkes and Jan Ekström proposed fetching a new timestamp on
+ resync in 2022. Use the byte offset here because a fetch on the next
+ call would use the end of a split header.
+Author: Streamarr
+Bug: https://trac.ffmpeg.org/ticket/9428
+Origin: other, https://ffmpeg.org/pipermail/ffmpeg-devel/2022-March/293778.html
+Forwarded: no
+Last-Update: 2026-12-11
+---
+Index: FFmpeg/libavcodec/mlp_parser.c
+===================================================================
+--- FFmpeg.orig/libavcodec/mlp_parser.c
++++ FFmpeg/libavcodec/mlp_parser.c
+@@ -27,6 +27,7 @@
+ #include <stdint.h>
+
+ #include "libavutil/internal.h"
++#include "libavutil/mathematics.h"
+ #include "get_bits.h"
+ #include "parser.h"
+ #include "mlp_parse.h"
+@@ -40,12 +41,36 @@
+     int bytes_left;
+
+     int in_sync;
++    int skipped_units;
++    int64_t packet_pos, packet_offset;
++    int64_t packet_pts, packet_dts;
++    int64_t last_pos;
+
+     int num_substreams;
+ } MLPParseContext;
+
++/* A PES timestamp belongs to its first access unit. Count only a prefix
++ * consisting entirely of complete units in the packet containing the sync. */
++static int count_units(const uint8_t *buf, int size)
++{
++    int count = 0;
++
++    while (size >= 6) {
++        int len = (AV_RB16(buf) & 0xfff) * 2;
++        if (len < 6 || len > size)
++            return 0;
++        buf  += len;
++        size -= len;
++        count++;
++    }
++    return size ? 0 : count;
++}
++
+ static av_cold int mlp_init(AVCodecParserContext *s)
+ {
++    MLPParseContext *mp = s->priv_data;
++
++    mp->packet_pos = mp->last_pos = -1;
+     ff_mlp_init_crc();
+     return 0;
+ }
+@@ -73,6 +98,19 @@
+         next = buf_size;
+     } else {
+         if (!mp->in_sync) {
++            const int j = s->cur_frame_start_index;
++            int64_t start;
++
++            // MPEG-TS can split a PES into many inputs. Only the first has
++            // timestamps, but all its fragments share a file position.
++            if (s->cur_frame_pos[j] != mp->packet_pos ||
++                s->cur_frame_pts[j] != AV_NOPTS_VALUE || s->cur_frame_dts[j] != AV_NOPTS_VALUE) {
++                mp->packet_pos    = s->cur_frame_pos[j];
++                mp->packet_offset = s->cur_frame_offset[j];
++                mp->packet_pts    = s->cur_frame_pts[j];
++                mp->packet_dts    = s->cur_frame_dts[j];
++            }
++
+             // Not in sync - find a major sync header
+
+             for (i = 0; i < buf_size; i++) {
+@@ -97,6 +135,23 @@
+                 return ret;
+             }
+
++            // The header can start in the previous input. A failed parity
++            // check can also have consumed a byte outside the combined data.
++            start = s->cur_offset + (i - 7);
++            mp->skipped_units = 0;
++            if (start != s->next_frame_offset) {
++                ff_fetch_timestamp(s, i - 7, 0, 0);
++                s->offset += start - s->next_frame_offset;
++                s->next_frame_offset = start;
++                if (s->pos >= 0 && s->pos == mp->packet_pos && start >= mp->packet_offset &&
++                    s->pts == AV_NOPTS_VALUE && s->dts == AV_NOPTS_VALUE) {
++                    s->pts    = mp->packet_pts;
++                    s->dts    = mp->packet_dts;
++                    s->offset = start - mp->packet_offset;
++                }
++                if (s->offset > 0 && s->offset <= buf_size)
++                    mp->skipped_units = count_units(buf + (buf_size - s->offset), s->offset);
++            }
+             return i - 7;
+         }
+
+@@ -176,6 +231,18 @@
+         avctx->frame_size =
+         s->duration = mh.access_unit_size;
+
++        if (mp->skipped_units && mh.group1_samplerate > 0 &&
++            avctx->pkt_timebase.num > 0 && avctx->pkt_timebase.den > 0) {
++            int64_t delta = av_rescale_q(mp->skipped_units,
++                                         (AVRational){ mh.access_unit_size, mh.group1_samplerate },
++                                         avctx->pkt_timebase);
++            if (s->pts != AV_NOPTS_VALUE)
++                s->pts = av_sat_add64(s->pts, delta);
++            if (s->dts != AV_NOPTS_VALUE)
++                s->dts = av_sat_add64(s->dts, delta);
++        }
++        mp->skipped_units = 0;
++
+         av_channel_layout_uninit(&avctx->ch_layout);
+         if (mh.stream_type == 0xbb) {
+             /* MLP stream */
+@@ -195,7 +262,15 @@
+         mp->num_substreams = mh.num_substreams;
+     }
+
++    // A continuation fragment does not start another PES.
++    if (!(s->flags & PARSER_FLAG_COMPLETE_FRAMES) && s->pos >= 0) {
++        if (s->pos == mp->last_pos && s->pts == AV_NOPTS_VALUE && s->dts == AV_NOPTS_VALUE)
++            s->pos = -1;
++        else
++            mp->last_pos = s->pos;
++    }
++
+     *poutbuf = buf;
+     *poutbuf_size = buf_size;
+
+     return next;

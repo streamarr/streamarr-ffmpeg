@@ -310,6 +310,30 @@ jobs:
           tar -xJf streamarr-release/*.tar.xz -C "${bin}" ffmpeg
           python3 streamarr/tests/swscale_noop_copy.py --ffmpeg "${bin}/ffmpeg"
 
+      # Without streamarr-0024 movenc leaves the size of a moov or moof that outgrows FFmpeg's
+      # 32,768-byte output buffer at 0 when it writes to a pipe, and no reader can follow the
+      # stream past that box. A job that starts 1 s before a keyframe copies 8 AAC tracks from the
+      # keyframe before it and encodes a ninth audio track from its start, so its first moof holds
+      # 11 s of every copied track: 34,920 bytes. The check writes its own source and compares
+      # what such a job writes to a pipe and to a file: with the transcode worker's movflags, with
+      # moof offsets in tfhd, and encrypted. It does the same for a moov of 70 copied tracks,
+      # delayed and in the header. linuxarm64 binaries cannot run on these runners.
+      - name: Check that MP4 written to a pipe keeps every box size
+        if: matrix.target != 'linuxarm64'
+        run: |
+          set -euo pipefail
+          bin="$(mktemp -d)"
+          tar -xJf streamarr-release/*.tar.xz -C "${bin}" ffmpeg
+          python3 streamarr/tests/piped_mp4_box_sizes.py --ffmpeg "${bin}/ffmpeg"
+
+      - name: Check TrueHD and MLP timestamps and positions at a seek and at file open
+        if: matrix.target != 'linuxarm64'
+        run: |
+          set -euo pipefail
+          bin="$(mktemp -d)"
+          tar -xJf streamarr-release/*.tar.xz -C "${bin}" ffmpeg ffprobe
+          python3 streamarr/tests/mlp_seek_timestamps.py --ffmpeg "${bin}/ffmpeg" --ffprobe "${bin}/ffprobe"
+
       - name: Upload the archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
