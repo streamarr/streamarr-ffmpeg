@@ -26,11 +26,11 @@ Frame = collections.namedtuple("Frame", "dts pts duration size crc")
 Packet = collections.namedtuple("Packet", "pts dts pos size digest key")
 
 
-def write_source(ffmpeg, source, codec, case):
+def write_source(ffmpeg, source, codec, case, interval=16):
     ffmpeg_run(ffmpeg, [
         "-f", "lavfi", "-i", "color=size=16x16:rate=1000/%d:duration=4" % case.seek_ms,
         "-f", "lavfi", "-i", "sine=frequency=997:sample_rate=%d:duration=4" % case.rate,
-        "-c:v", "ffv1", "-g", "1", "-ac", "2", "-c:a", codec, "-max_interval", "16",
+        "-c:v", "ffv1", "-g", "1", "-ac", "2", "-c:a", codec, "-max_interval", str(interval),
         "-strict", "experimental", "-y", source])
 
 
@@ -55,17 +55,19 @@ def read_audio(ffmpeg, source, rate, seek_ms=None):
     return packets, pcm
 
 
-def probe(ffprobe, source, raw=False, seek_ms=None):
+def probe(ffprobe, source, raw=False, seek_ms=None, max_packet_size=None):
     # Keep video selected during the seek. Selecting only audio seeks to an earlier
     # audio keyframe, bypassing the discarded blocks.
     options = ["-fflags", "+noparse+nofillin"] if raw else []
     if seek_ms is not None:
         options += ["-read_intervals", "%.3f%%+0.050" % (seek_ms / 1000)]
+    if max_packet_size is not None:
+        options += ["-max_packet_size", str(max_packet_size)]
     output = subprocess.check_output([ffprobe, "-v", "error"] + options + [
         "-show_packets", "-show_data_hash", "sha256", "-show_entries",
         "packet=codec_type,pts,dts,pos,size,data_hash,flags", "-of", "json", source],
         timeout=TIMEOUT_SECONDS)
-    return [Packet(p["pts"], p.get("dts"), p.get("pos"), int(p["size"]), p["data_hash"],
+    return [Packet(p.get("pts"), p.get("dts"), p.get("pos"), int(p["size"]), p["data_hash"],
                    "K" in p["flags"])
             for p in json.loads(output)["packets"] if p["codec_type"] == "audio"]
 
@@ -106,7 +108,7 @@ def check_seek(ffmpeg, ffprobe, source, case):
                            (after[0].pos, blocks[index].pos))
 
 
-def check_clip(ffmpeg, ffprobe, directory, source, codec):
+def check_clip(ffmpeg, ffprobe, directory, source, codec, case):
     """Cut between syncs and compare a sequential read with the unparsed blocks."""
     clip = os.path.join(directory, "clip.mkv")
     copy = ["-i", source, "-ss", "0.002", "-map", "0:a", "-c:a", "copy", "-copyinkf", "-y"]
@@ -122,43 +124,71 @@ def check_clip(ffmpeg, ffprobe, directory, source, codec):
         if packet != block._replace(dts=block.pts):
             raise RuntimeError("Matroska block %s, parsed %s" % (block, packet))
     print("%s Matroska clip: ok" % codec)
-    if codec == "truehd":
-        for payload in (1, 2930):
-            ts = os.path.join(directory, "clip.m2ts")
-            ffmpeg_run(ffmpeg, copy + ["-pes_payload_size", str(payload), ts])
-            check_pes(ffprobe, ts, blocks, sync, payload)
-            print("TrueHD MPEG-TS clip, pes_payload_size %d: ok" % payload)
+    if codec != "truehd":
+        return
+    ts = os.path.join(directory, "clip.m2ts")
+    for payload in (1, 2930):
+        ffmpeg_run(ffmpeg, copy + ["-pes_payload_size", str(payload), ts])
+        check_pes(ffprobe, ts, blocks, sync, payload)
+
+    # With just one PES the demuxer cannot fill missing timestamps backwards
+    # from a later PES. The first 346 bytes include the entire sync header.
+    ffmpeg_run(ffmpeg, copy + ["-t", "0.050", "-pes_payload_size", "2930", ts])
+    if sync != 14 or sum(b.size for b in blocks[:sync]) != 338:
+        raise RuntimeError("expected a 338-byte prefix of 14 access units")
+    if len(probe(ffprobe, ts, raw=True)) != 1:
+        raise RuntimeError("expected a single PES in the 50 ms clip")
+    check_pes(ffprobe, ts, blocks[:60], sync, 2930, (None, 184, 345, 346))
+
+    # The sync lies beyond the four saved packet descriptors in one clip
+    # and inside a later PES in the other.
+    write_source(ffmpeg, source, codec, case, interval=64)
+    copy += ["-t", "0.240"]
+    ffmpeg_run(ffmpeg, copy + [clip])
+    blocks = probe(ffprobe, clip, raw=True)
+    sync = next((i for i, block in enumerate(blocks) if block.key), None)
+    if sync != 62 or sum(b.size for b in blocks[:sync]) <= 4 * 184:
+        raise RuntimeError("expected a long prefix before the first major sync")
+    for payload in (2930, 1024):
+        ffmpeg_run(ffmpeg, copy + ["-pes_payload_size", str(payload), ts])
+        check_pes(ffprobe, ts, blocks, sync, payload, (None, 184))
 
 
-def check_pes(ffprobe, ts, blocks, sync, payload):
-    """The same access units now share PES packets. Only the first gets the PES PTS."""
-    parsed = probe(ffprobe, ts)
-    if len(parsed) != len(blocks) - sync:
-        raise RuntimeError("unexpected number of MPEG-TS packets after sync")
+def check_pes(ffprobe, ts, blocks, sync, payload, packet_sizes=(None,)):
+    """Derive times and positions from whole PES packets before fragmenting them."""
+    expected = []
     index = 0
     for pes in probe(ffprobe, ts, raw=True):
         start = index
         remaining = pes.size
-        while remaining > 0:
+        while remaining > 0 and index < len(blocks):
             unit = blocks[index]
             remaining -= unit.size
             if index >= sync:
                 # 40 samples at 48 kHz span 75 ticks on the 90 kHz PES clock.
                 pts = pes.pts + (index - start) * 75
                 pos = pes.pos if index == start or index == sync else None
-                packet = parsed[index - sync]
-                expected = (pts, pts, pos, unit.digest)
-                if (packet.pts, packet.dts, packet.pos, packet.digest) != expected:
-                    raise RuntimeError("PES at %s, unit %d expected PTS/DTS %d and pos %s, got %s" %
-                                       (pes.pos, index - start, pts, pos, packet))
+                expected.append(unit._replace(pts=pts, dts=pts, pos=pos))
             index += 1
         if remaining:
             raise RuntimeError("muxer split an access unit across PES packets")
         if start <= sync < index:
             if (start == sync) != (payload == 1) or index <= sync + 1:
                 raise RuntimeError("unexpected grouping in the PES containing the major sync")
+            if (start == 0) != (payload == 2930):
+                raise RuntimeError("major sync in the wrong PES packet")
     if index != len(blocks):
         raise RuntimeError("PES payloads do not cover every access unit")
+    for size in packet_sizes:
+        name = "TrueHD MPEG-TS, %d units, payload %d, max_packet_size %s" % (
+            len(expected), payload, size or "default")
+        parsed = probe(ffprobe, ts, max_packet_size=size)
+        if len(parsed) != len(expected):
+            raise RuntimeError("%s: got %d units" % (name, len(parsed)))
+        for i, (want, got) in enumerate(zip(expected, parsed)):
+            if got != want:
+                raise RuntimeError("%s, unit %d expected %s, got %s" % (name, i, want, got))
+        print("%s: ok" % name)
 
 
 def main():
@@ -183,7 +213,7 @@ def main():
                     print("%s: ok" % name)
                 if case.rate == 48000 and case.seek_ms == 3030:
                     try:
-                        check_clip(arguments.ffmpeg, ffprobe, directory, source, codec)
+                        check_clip(arguments.ffmpeg, ffprobe, directory, source, codec, case)
                     except (RuntimeError, subprocess.SubprocessError) as error:
                         failures += 1
                         print("%s clip: WRONG, %s" % (codec, error))
